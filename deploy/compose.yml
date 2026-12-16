@@ -1,0 +1,86 @@
+# EXAMPLE ONLY: this is not a tested deploy for any one host.
+#
+# It runs the released image (see .github/workflows/release.yml) with the services it needs.
+# Every port binds to 127.0.0.1. The host must give the HTTPS reverse proxy, the hostnames,
+# the secrets, and the backups: see "What a host must give" in docs/DEPLOYMENT.md.
+#
+# Usage: put this file and a filled-in .env (from .env.example) in one folder, then run
+#   VERSION=0.1.0 docker compose up -d
+# The repository is not needed on the host. scripts/backup_all.sh expects the
+# container names that the project name below gives.
+#
+# The proxy sends the frontend hostname to 127.0.0.1:8501 and the API hostname to
+# 127.0.0.1:8000. Qdrant (6333) and Langfuse (3000) are for an SSH tunnel only.
+
+name: contract-intelligence
+
+x-image: &image ${IMAGE:-ghcr.io/arunjoyt/contract-intelligence}:${VERSION:?set VERSION, e.g. 0.1.0}
+
+services:
+  app:
+    image: *image
+    restart: unless-stopped
+    depends_on: [qdrant, langfuse]
+    env_file: .env
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      LANGFUSE_HOST: http://langfuse:3000
+    ports: ["127.0.0.1:8000:8000"]
+
+  frontend:
+    image: *image
+    restart: unless-stopped
+    command: streamlit run frontend/app.py --server.port 8501 --server.address 0.0.0.0
+    depends_on: [app]
+    env_file: .env
+    environment:
+      BACKEND_URL: http://app:8000
+    ports: ["127.0.0.1:8501:8501"]
+
+  qdrant:
+    image: qdrant/qdrant:v1.19.1
+    restart: unless-stopped
+    volumes: [qdrant_data:/qdrant/storage]
+    ports: ["127.0.0.1:6333:6333"]
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: langfuse
+    volumes: [pg_data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  langfuse:
+    image: langfuse/langfuse:2
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/langfuse
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET}
+      SALT: ${LANGFUSE_SALT}
+      NEXTAUTH_URL: ${LANGFUSE_NEXTAUTH_URL:-http://localhost:3000}
+      TELEMETRY_ENABLED: "false"
+      # Seed a project on first boot, so the LANGFUSE_* keys in .env work at once.
+      LANGFUSE_INIT_ORG_ID: contract-intelligence-org
+      LANGFUSE_INIT_ORG_NAME: Contract Intelligence
+      LANGFUSE_INIT_PROJECT_ID: contract-intelligence-project
+      LANGFUSE_INIT_PROJECT_NAME: contract-intelligence
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY}
+      LANGFUSE_INIT_USER_EMAIL: admin@localhost.local
+      LANGFUSE_INIT_USER_NAME: Admin
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_ADMIN_PASSWORD}
+    ports: ["127.0.0.1:3000:3000"]
+
+volumes:
+  pg_data:
+  qdrant_data:

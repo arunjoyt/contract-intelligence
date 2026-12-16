@@ -9,3 +9,10 @@ __pycache__/
 .github/
 evaluation/results.json
 tests/
+.env.*
+CLAUDE.local.md
+scripts/*.local.sh
+evaluation/tuning/
+evaluation/client/
+.pytest_cache/
+.ruff_cache/

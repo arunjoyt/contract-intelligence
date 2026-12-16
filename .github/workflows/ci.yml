@@ -2,7 +2,10 @@ name: CI
 
 on:
   push:
+    branches: ["**"]  # tags go to release.yml, which calls this file
   pull_request:
+  # release.yml runs the same lint and tests before it builds the image.
+  workflow_call:
 
 jobs:
   lint-and-test:

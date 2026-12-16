@@ -23,6 +23,8 @@ langfuse==2.53.9
 
 # Frontend
 streamlit==1.39.0
+# pyarrow 25+ needs NumPy 2, but langchain 0.3.7 caps NumPy below 2. Drop once deps are locked (#100).
+pyarrow==24.0.0
 
 # Utilities
 python-dotenv==1.0.1

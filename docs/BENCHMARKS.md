@@ -6,9 +6,9 @@ over a ~60-chunk corpus with no concurrency — too small for retrieval latency 
 be interesting. What transfers is *how* each number was measured and *what would
 change under real load* (§ [At scale](#what-changes-at-scale)).
 
-The figures below were taken on the actual production box (AWS EC2 `t3.large`)
-during the #139 EC2 migration rehearsal, not on a laptop — so the network path to
-OpenAI and the 2-vCPU CPU inference are the real deployment's, not an M1's. An
+The figures below were taken on a production-class server (2 vCPU, 8 GB RAM)
+during the #139 deployment rehearsal, not on a laptop — so the network path to
+OpenAI and the 2-vCPU CPU inference are a real deployment's, not an M1's. An
 earlier revision of this doc measured the same pipeline on an Apple M1; where the
 gap is instructive it is called out inline.
 
@@ -37,7 +37,7 @@ and the golden-set dataset is not required — see **#146**.
 | **Query-path sample** | 53 `eval_question` traces — one `python evaluation/evaluate.py --split test --no-judge` pass. Same span shape as the production `query` pipeline **minus `filter_extraction`** (the eval harness passes filters explicitly; see the note in the query table). |
 | **Ingest-path sample** | `full_ingest` traces from `POST /ingest/full` over the demo corpus, plus `webhook_reindex` traces from two single-document webhook edits. |
 | **Build under test** | `5cda5d5` (2026-08-31). Includes `REWRITE_MODEL=gpt-4o-mini` (#128), `rewrite`-as-`generation` (#134 — the sampled traces carry real rewrite token cost) and the #138 query-embed split (the dense retrieval leg no longer re-embeds; `embed_query` is its own span). |
-| **Hardware** | AWS EC2 `t3.large` — 2 vCPU (burstable), 8 GB RAM, Ubuntu 22.04. All services (Qdrant, Langfuse + Postgres, reranker, nginx) co-resident on the one box (Option B topology, `docs/DEPLOYMENT.md`). Cross-encoder inference is CPU-only — no MPS/CUDA. |
+| **Hardware** | 2 vCPU (burstable), 8 GB RAM, Ubuntu 22.04. All services (Qdrant, Langfuse + Postgres, reranker, reverse proxy) co-resident on the one box (Option B topology, `docs/DEPLOYMENT.md`). Cross-encoder inference is CPU-only — no MPS/CUDA. |
 | **Corpus** | 59 chunks — 40 documents (31 Contracts + 9 Terms and Conditions; Contract PDF attachments index under the parent). `text-embedding-3-small`, 1536-dim, cosine. |
 | **Warm vs cold** | Query numbers are **warm** — reranker loaded, BM25 index built. Cold start is measured separately in § [Cold start](#cold-start). |
 | **Concurrency** | None. One sequential caller. Every p95 here is single-request variance, not contention. |
@@ -51,7 +51,7 @@ Per-stage and end-to-end latency, 53-question `--split test --no-judge` run:
 
 | Stage | Type | n | p50 | p95 | mean | Notes |
 |---|---|---|---|---|---|---|
-| `rewrite` | generation | 53 | 1.461 s | 2.130 s | 1.571 s | one `gpt-4o-mini` chat call (HyDE — writes a hypothetical answer paragraph); 71 prompt / 140 completion tokens mean. Latency is OpenAI round-trip from `eu-central-1`, not local compute |
+| `rewrite` | generation | 53 | 1.461 s | 2.130 s | 1.571 s | one `gpt-4o-mini` chat call (HyDE — writes a hypothetical answer paragraph); 71 prompt / 140 completion tokens mean. Latency is the OpenAI round-trip from the server, not local compute |
 | `filter_extraction` | span | — | — | — | — | **not measured** — the eval harness skips it. In the `query` pipeline it is a synchronous keyword scan of the question string (`_extract_filters`), no I/O, sub-millisecond |
 | `embed_query` | generation | 53 | ~0.3 s | — | — | **not broken out** by `benchmark_from_langfuse.py`; the ~0.32 s residual between the summed stages (3.57 s) and end-to-end p50 (3.88 s) is `embed_query` (one `text-embedding-3-small` call, ~75 tokens) plus orchestration overhead |
 | `hybrid_search` | span | 53 | 0.011 s | 0.027 s | 0.013 s | BM25 (in-memory) ∥ Qdrant vector search, RRF fused, top-20. **~15× faster than the M1 revision (0.166 s)** — #138 removed the duplicate dense-leg embed that used to sit inside this span |
@@ -73,7 +73,7 @@ p95 spread is `generate` (OpenAI-side variance, 0.94 → 2.72 s) plus `rewrite`
 ## Cold start
 
 Paid once, at API startup (`api/main.py` checks the collection, rebuilds the BM25
-index, and warms the reranker before serving). Measured on the `t3.large` from a
+index, and warms the reranker before serving). Measured on the 2-vCPU server from a
 `docker compose restart app`, via Docker's log timestamps:
 
 | Phase | Time | Notes |
@@ -99,7 +99,7 @@ not the pipeline warm-up, is the bulk of it.
 |---|---|
 | Wall time | **17.7 s** for 40 documents / 59 chunks |
 | Throughput | ~2.3 docs/s, ~3.3 chunks/s |
-| Dominant cost | `embed` — 40 sequential `text-embedding-3-small` calls, **~0.44 s each** (network round-trip `eu-central-1` → OpenAI; ~2× the M1's ~0.19 s). Parsing, chunking and Qdrant upsert are near-zero next to the embedding round-trips. |
+| Dominant cost | `embed` — 40 sequential `text-embedding-3-small` calls, **~0.44 s each** (network round-trip server → OpenAI; ~2× the M1's ~0.19 s). Parsing, chunking and Qdrant upsert are near-zero next to the embedding round-trips. |
 | Embed tokens | 3,032 total for the whole corpus |
 
 Embedding is **one batched call per document, documents processed serially** — the
@@ -147,15 +147,14 @@ agrees here.
 Generation dominates the marginal cost; ingest is a rounding error. At
 **$0.0026/query**:
 
-| Query volume | OpenAI / month | + VM (`t3.large` on-demand, `eu-central-1`, + 30 GB gp3) | Total |
-|---|---|---|---|
-| 200 queries/day | ~$16 | ~$60 | **~$75/mo** |
-| 1,000 queries/day | ~$78 | ~$60 | **~$140/mo** |
+| Query volume | OpenAI / month |
+|---|---|
+| 200 queries/day | ~$16 |
+| 1,000 queries/day | ~$78 |
 
 Assumption: query mix and token counts match the `--split test` set (contract
 Q&A, ~745-token prompts). A verbose-answer or larger-context workload scales the
-`generate` term linearly. A reserved instance or Savings Plan roughly halves the
-VM term.
+`generate` term linearly. Add the cost of the host, which depends on where you run it.
 
 ---
 
@@ -171,7 +170,7 @@ These numbers are from 59 chunks and one caller. What moves first as either grow
 - **Reranker under concurrency** — one lazy singleton, CPU inference on 2
   burstable vCPUs, no batching across requests. Single-caller `rerank` is already
   1.15 s here; concurrent queries serialize on it and the p95 would climb sharply
-  above one concurrent caller. This is the tightest constraint on this instance
+  above one concurrent caller. This is the tightest constraint on this server
   size — see #140.
 - **Qdrant vector search** — HNSW latency is roughly flat into the millions of
   vectors, so this stays sub-second. Memory is the constraint: ~6 KB per 1536-dim
@@ -187,7 +186,7 @@ These numbers are from 59 chunks and one caller. What moves first as either grow
 ## Related
 
 - `docs/ARCHITECTURE.md` § Observability — the span/generation shapes these numbers come from
-- #139 — the EC2 migration rehearsal these `t3.large` figures were taken during
+- #139 — the deployment rehearsal these 2-vCPU figures were taken during
 - #148 — query-path latency investigation (`rewrite` + `rerank` are ~⅔ of median `/query`)
 - #146 — `benchmark_from_langfuse.py` / `evaluate.py` friction on a fresh deploy
 - #140 — concurrency benchmark + concurrent-user capacity envelope

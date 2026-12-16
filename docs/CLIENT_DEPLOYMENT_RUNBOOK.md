@@ -3,7 +3,7 @@
 **Audience:** internal — engineers deploying for a new client. **Topology:** Option B
 (standalone app + ERPNext OAuth2), single VM.
 
-`docs/DEPLOYMENT.md` § "AWS Deployment (Option B, single EC2 instance)" is the authoritative
+`docs/DEPLOYMENT.md` § "Deploying a release (Option B)" is the authoritative
 command-level reference. This runbook is the ordered checklist with the client-specific decisions
 and the known traps pulled to the front. Work top to bottom; each phase depends on the previous
 one. Copy this into the client's project folder and tick as you go.
@@ -62,7 +62,9 @@ API-permission item is the usual cause of a stalled deploy.
 - [ ] **Client subdomain + DNS control** — you need to create two A records
 - [ ] **Naming decision**: the two hostnames, e.g. `contracts.client.com` (frontend) and
   `api-contracts.client.com` (API)
-- [ ] **Target server**: 2 vCPU / 8 GB / 30 GB, Ubuntu 22.04 LTS or Amazon Linux 2023
+- [ ] **Target server**: 2 vCPU / 8 GB RAM / 30 GB disk, Linux with Docker and the compose plugin
+- [ ] **Release version** to deploy (a `v*` tag; the image is
+  `ghcr.io/arunjoyt/contract-intelligence:<version>`)
 - [ ] **Document scope confirmed** — standard is `Contract` + `Terms and Conditions` +
   contract-attached PDFs. Anything wider is a code change, not config.
 - [ ] **Data-handling sign-off** from the client (contract text is processed by OpenAI)
@@ -73,32 +75,22 @@ API-permission item is the usual cause of a stalled deploy.
 
 *~1 day*
 
-- [ ] Launch the VM (`t3.large` minimum — Qdrant, Langfuse + Postgres, FastAPI, Streamlit,
-  nginx, and the reranker model all share one box)
-- [ ] Security group — inbound `22` (your IP only), `80`, `443` (`0.0.0.0/0`); outbound all
-- [ ] Allocate a static / Elastic IP and associate it (so DNS survives reboots)
-- [ ] Two `A` records → the IP: the frontend host and the API host
-- [ ] Wait for DNS propagation *before* running certbot — it validates via HTTP-01 on port 80
-- [ ] Bootstrap the box:
+The host gives what the image does not: see `docs/DEPLOYMENT.md` § "What a host must give".
 
-```bash
-# Docker + compose plugin + certbot
-curl -fsSL https://get.docker.com | sudo sh
-sudo usermod -aG docker $USER   # log out/in after
-sudo apt install -y docker-compose-plugin certbot
-```
-
-- [ ] Issue certificates:
-
-```bash
-sudo certbot certonly --standalone \
-  -d contracts.client.com \
-  -d api-contracts.client.com
-```
+- [ ] Get a server with 2 vCPU / 8 GB RAM / 30 GB disk. The reranker, Qdrant, Langfuse + Postgres,
+  FastAPI, and Streamlit share it.
+- [ ] Allow inbound SSH from your IP only and HTTPS from anywhere. Allow all outbound traffic.
+- [ ] Give the server a fixed public address, so DNS survives a reboot.
+- [ ] Point two DNS records at it: the frontend host and the API host.
+- [ ] Install Docker and the compose plugin.
+- [ ] Set up the HTTPS reverse proxy with TLS for both hosts:
+  - frontend host → `127.0.0.1:8501`, with WebSocket support (Streamlit needs it)
+  - API host → `127.0.0.1:8000`, with a response timeout of 120 s or more
+  - keep the `Host` header
 
 > ⚠️ **Never expose** ports `6333` (Qdrant), `3000` (Langfuse), `5432` (Postgres). They stay on
-> the internal `rag_internal` Docker network. `docker-compose.yml` already binds 6333/3000 to
-> `127.0.0.1` only — do not add public mappings. Operator access is via SSH tunnel (see Phase 6).
+> the internal Docker network. `deploy/compose.yml` binds every port to `127.0.0.1` only — do
+> not add public mappings. Operator access is via SSH tunnel (see Phase 6).
 
 ---
 
@@ -165,7 +157,8 @@ and this exact JSON body:
 
 *~½ day*
 
-- [ ] Clone the repo onto the box; `cp .env.example .env`
+- [ ] Put `deploy/compose.yml` and a copy of `.env.example` named `.env` in one folder on the
+  box. The image holds the code, so the box does not need a checkout to run the stack.
 - [ ] Fill `.env` — full field reference in the [Environment reference](#environment-reference)
   section
 - [ ] Generate secrets:
@@ -179,15 +172,13 @@ openssl rand -hex 16   # POSTGRES_USER, POSTGRES_PASSWORD
 # LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY — any string, self-seed on first boot
 ```
 
-- [ ] Set `FRONTEND_DOMAIN` / `API_DOMAIN` (bare hostnames, no scheme) — these drive nginx's
-  config template at container start; `nginx.conf` is never hand-edited
 - [ ] Set `OAUTH_REDIRECT_URI`, `FRONTEND_URL`, `PUBLIC_API_URL` to the public HTTPS URLs
 - [ ] Confirm ERPNext is reachable from the box: `curl -I $ERPNEXT_URL`
 - [ ] Launch:
 
 ```bash
-docker compose up -d
-docker compose ps   # all 6 services healthy: app, frontend, qdrant, langfuse, postgres, nginx
+VERSION=<version> docker compose up -d
+docker compose ps   # all 5 services up: app, frontend, qdrant, langfuse, postgres
 curl https://api-contracts.client.com/health
 ```
 
@@ -196,16 +187,15 @@ curl https://api-contracts.client.com/health
 > the original values or the `langfuse` service fails to connect. Rotating them means recreating
 > the volume.
 
-> ⚠️ **nginx `default_server` trap.** The stock `nginx:alpine` image ships
-> `/etc/nginx/conf.d/default.conf` ("Welcome to nginx", `server_name localhost`) which sorts
-> first and catches any request whose Host header isn't ours (bots on the raw IP). Our template's
-> port-80 block is marked `default_server` to win — verify a raw-IP request doesn't hit the stock
-> page after launch.
+> ℹ️ **Running the repo's scripts.** The image holds `scripts/` and `evaluation/`. On the box,
+> run them in the `app` container: `docker compose exec app python scripts/<name>.py`. The
+> container already has the `.env` values. A `python …` command below also works from any
+> checkout with the same `.env`.
 
 - [ ] **Correct Langfuse's stale model prices** — run once now, before any traces accumulate:
 
   ```bash
-  python scripts/langfuse_fix_model_prices.py   # reads LANGFUSE_* from .env
+  docker compose exec app python scripts/langfuse_fix_model_prices.py   # reads LANGFUSE_* from the env
   ```
 
   Self-hosted Langfuse 2.x's bundled table prices `gpt-4o` at its mid-2024 launch rate
@@ -416,37 +406,36 @@ scoped add-on.
 > [#116](https://github.com/arunjoyt/contract-intelligence/issues/116); **the client's ERPNext
 > is out of our backup scope** and stays with the client.
 
+- [ ] The backup scripts run on the host, not in the image. Clone the repository on the box for
+  them (or copy its `scripts/` folder).
 - [ ] Copy `scripts/backup_all.local.sh.example` → `scripts/backup_all.local.sh` (gitignored) and
   fill in `BACKUP_ROOT` (+ `BENCH_*` / `SITE_NAME` only if ERPNext is self-hosted on this box)
 - [ ] Run `./scripts/backup_all.sh` once by hand and confirm it produces files. It wraps Qdrant
   snapshot + Langfuse `pg_dump` + (bench only if present) ERPNext backup; each step
   skips-with-warning rather than failing the run. Check step `[3/3]` prints your real
   `POSTGRES_USER` (`role …` in the header), not `langfuse` — the script reads it from this
-  repo's `.env`, so run from a checkout that has `.env`, or set `ENV_FILE` in
-  `backup_all.local.sh`
+  repo's `.env` by default. Set `ENV_FILE` in `backup_all.local.sh` to the `.env` next to
+  `deploy/compose.yml`
 - [ ] **If the client runs ERPNext elsewhere** (the usual case): the bench step skips — you cover
   Qdrant + Langfuse only; the client owns ERPNext backups
 - [ ] Add the schedule yourself, e.g.:
   `0 2 * * * cd /path/to/contract-intelligence && ./scripts/backup_all.sh >> /var/log/ci-backup.log 2>&1`
 - [ ] Decide retention + **off-box copy** — `backup_all.sh` only writes to `$BACKUP_ROOT` on the
-  local disk. A daily EBS snapshot of the instance (covers `qdrant_data` / `pg_data`) is the
-  simplest single-box answer; otherwise `aws s3 sync $BACKUP_ROOT s3://…` after the backup run
+  local disk. Copy `$BACKUP_ROOT` to storage outside the server after each run, or use the
+  host's disk snapshots if they cover the `qdrant_data` / `pg_data` volumes
 - [ ] Note in the handover doc: `.env` is **not** in any backup by design — it lives in the
   client's secrets manager
 
 ### Ops docs to leave
 
-- [ ] Cert renewal cron:
-  `0 3 * * * certbot renew --quiet && docker compose exec nginx nginx -s reload`
-- [ ] Deploy procedure: `git pull && docker compose up -d --build`
+- [ ] TLS certificate renewal: whatever the host's proxy uses (record it here)
+- [ ] Upgrade procedure: `VERSION=<new-version> docker compose up -d` (pulls the new image)
   - `.env` value change → `docker compose up -d --force-recreate <service>`
-  - code change → `--build` (source is baked into the image; `--force-recreate` alone keeps stale
-    code)
 - [ ] Operator access to Langfuse / Qdrant — SSH tunnel only:
-  - `ssh -L 3000:localhost:3000 user@<ip>` → `http://localhost:3000`
+  - `ssh -L 3000:localhost:3000 user@<host>` → `http://localhost:3000`
     (login `admin@localhost.local` / `LANGFUSE_ADMIN_PASSWORD`)
-  - `ssh -L 6333:localhost:6333 user@<ip>` → `http://localhost:6333/dashboard`
-- [ ] After any Langfuse version bump: re-run `python scripts/langfuse_fix_model_prices.py
+  - `ssh -L 6333:localhost:6333 user@<host>` → `http://localhost:6333/dashboard`
+- [ ] After any Langfuse version bump: re-run `docker compose exec app python scripts/langfuse_fix_model_prices.py
   --dry-run` — a newer bundled price table may make the `gpt-4o` override redundant (or need
   a new one). See Phase 3.
 
@@ -486,7 +475,6 @@ scoped add-on.
 | `LANGFUSE_ADMIN_PASSWORD` | generate | hex 32; UI login |
 | `LANGFUSE_PUBLIC_KEY` / `_SECRET_KEY` | generate | any string; self-seed on first boot |
 | `POSTGRES_USER` / `_PASSWORD` | generate | hex 16; **fresh box only** — else match existing volume |
-| `FRONTEND_DOMAIN` / `API_DOMAIN` | client | bare hostnames, no scheme; drive nginx template |
 | `FRONTEND_URL` / `PUBLIC_API_URL` | client | full `https://` URLs |
 | `QUERY_REWRITE_STRATEGY` | — | default `hyde` |
 | `OPENAI_MODEL` / `EMBEDDING_MODEL` | — | defaults `gpt-4o` / `text-embedding-3-small`. Changing embedding dim → recreate collection + full re-ingest |
@@ -518,5 +506,6 @@ scoped add-on.
 | Every webhook returns `401 Invalid webhook signature` | "Enable Security" unchecked on the Webhook record, or `webhook_secret` ≠ `WEBHOOK_SECRET` |
 | Full ingest indexes 0 documents | API key/secret permissions on `Contract`; `ERPNEXT_URL` reachable from the box; check `app` logs for the fetch error |
 | `langfuse` service crash-loops on boot | Postgres credential mismatch against an existing `pg_data` volume — see Phase 3 |
-| Raw-IP request shows "Welcome to nginx" | stock `default.conf` winning — see Phase 3 nginx trap |
+| Frontend loads but stays blank / "Connecting" | the host's proxy has no WebSocket support for the frontend host |
+| `/query` fails with a gateway timeout | the API host's proxy timeout is under 120 s |
 | Answers empty or citations wrong | confirm reranker warmed at startup (`app` logs); then `docs/PIPELINE_TUNING.md` |

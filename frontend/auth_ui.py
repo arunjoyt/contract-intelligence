@@ -9,7 +9,7 @@ import streamlit as st
 _BACKEND_URL = os.environ.get("BACKEND_URL", "http://localhost:8000")
 # PUBLIC_API_URL is the externally reachable FastAPI URL used for browser redirects.
 # Defaults to BACKEND_URL so local dev (where both are localhost:8000) works without
-# extra config; must be set to the public domain in production (behind nginx).
+# extra config; must be set to the public API URL in production (behind the HTTPS proxy).
 _PUBLIC_API_URL = os.environ.get("PUBLIC_API_URL", _BACKEND_URL)
 
 

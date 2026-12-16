@@ -98,7 +98,7 @@ See `docs/ARCHITECTURE.md` for the full data-flow and schema breakdown.
 | API | FastAPI |
 | Frontend | Streamlit |
 | Auth | ERPNext OAuth2 + JWT (Option B) |
-| Infra | Docker Compose + Nginx, GitHub Actions |
+| Infra | Docker image on GHCR, Docker Compose, GitHub Actions |
 
 ## Project Structure
 
@@ -156,18 +156,16 @@ contract-intelligence/
 │   ├── MODEL_PROVIDER_SWAP.md  # Developer steps to switch LLM/embedding provider (#51)
 │   ├── PIPELINE_TUNING.md      # How every knob (chunk_size → rewrite → top_k → top_n → model) would be tuned
 │   └── BENCHMARKS.md           # Reproducible latency & cost baseline (query + ingest paths)
-├── nginx/
-│   ├── nginx.conf              # Base reverse-proxy config (Option B production)
-│   └── templates/
-│       └── contract-intelligence.conf.template  # envsubst template for FRONTEND_DOMAIN/API_DOMAIN
+├── deploy/
+│   └── compose.yml             # Example: run a released image with its services (not host-specific)
 ├── .github/
 │   └── workflows/
-│       └── ci.yml              # Lint + unit tests (every push)
+│       ├── ci.yml              # Lint + unit tests (every push)
+│       └── release.yml         # v* tag → tests → image → GHCR
 ├── config.py                   # Central model config — OPENAI_MODEL, EMBEDDING_MODEL env vars
-├── docker-compose.yml          # Production: all services on rag_internal, nginx on 80/443
+├── docker-compose.yml          # Local full stack, built from source
 ├── docker-compose.frontend.yml # Dev override: exposes service ports directly to host
-├── docker-compose.local-prod.yml  # Local override for testing the production nginx topology
-├── Dockerfile
+├── Dockerfile                  # One image for app and frontend (CPU torch, reranker baked in)
 ├── requirements.txt
 ├── pyproject.toml
 ├── .env.example
@@ -197,36 +195,33 @@ contract-intelligence/
    ```
 7. Open `http://localhost:8501` — click **Login with ERPNext** and sign in with an allowed role (`Purchase Manager`, `Purchase User`, `Accounts User`, or `System Manager`).
 
-## Production Deployment (Option B)
+## Releases and Deployment (Option B)
 
-See `docs/DEPLOYMENT.md` for the full topology and step-by-step instructions. The short version:
+A release is one container image. Push a `v<version>` tag on `main` that matches the version in
+`pyproject.toml`. CI then runs the lint and the tests, builds the image, checks that it answers
+`GET /health`, and pushes it to `ghcr.io/arunjoyt/contract-intelligence:<version>`. The `app` and
+`frontend` services both run this image.
 
-1. Set your domains in `.env` (bare hostnames, no scheme — substituted into nginx's config
-   automatically at container start, no manual file editing needed):
-   ```
-   FRONTEND_DOMAIN=contract-intelligence.example.com
-   API_DOMAIN=api.contract-intelligence.example.com
-   ```
-2. Provision TLS certs for those same domains:
-   ```bash
-   certbot certonly --standalone \
-     -d contract-intelligence.example.com \
-     -d api.contract-intelligence.example.com
-   ```
-3. Fill in the rest of the production values in `.env`:
-   - Strong random values for `WEBHOOK_SECRET`, `ADMIN_SECRET`, `JWT_SECRET`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`
-   - Set URL vars to your actual domains:
-     ```
-     OAUTH_REDIRECT_URI=https://api.contract-intelligence.example.com/auth/callback
-     FRONTEND_URL=https://contract-intelligence.example.com
-     PUBLIC_API_URL=https://api.contract-intelligence.example.com
-     ```
-   - Update the ERPNext OAuth client's Redirect URI to match `OAUTH_REDIRECT_URI`
-4. Start everything:
-   ```bash
-   docker compose up -d
-   ```
-   All services run on the internal `rag_internal` network; nginx is the only service with public ports (80/443).
+`deploy/compose.yml` is an example that runs a release with Qdrant, Postgres, and Langfuse. Every
+port binds to `127.0.0.1`:
+
+```bash
+VERSION=0.1.0 docker compose -f deploy/compose.yml up -d
+```
+
+The image does not include a proxy, TLS, or backups. A host must give:
+
+- an HTTPS reverse proxy with WebSocket support (Streamlit needs it)
+- a response timeout of 120 s or more on the API hostname
+- a proxy that keeps the `Host` header
+- two hostnames: frontend and API
+- a public URL for the ERPNext webhook
+- a safe place for the secrets
+- backups of Qdrant and Postgres, kept outside the server
+- about 3 GB of RAM for the stack
+
+See `docs/DEPLOYMENT.md` § "Deploying a release" for the steps, and
+`docs/adr/0003-one-image-any-host.md` for the reasons.
 
 ## Environment Variables
 

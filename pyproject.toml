@@ -1,7 +1,7 @@
 [project]
-name = "procurement-rag"
+name = "contract-intelligence"
 version = "0.1.0"
-description = "RAG system answering natural-language procurement questions grounded in ERPNext data"
+description = "RAG system answering natural-language contract questions grounded in ERPNext data"
 requires-python = ">=3.11"
 
 [tool.ruff]
