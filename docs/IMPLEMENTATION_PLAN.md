@@ -315,13 +315,12 @@ Calls `POST {BACKEND_URL}/query` via `httpx` with `Authorization: Bearer <jwt>` 
 | `qdrant` | `qdrant/qdrant:latest` | `127.0.0.1:6333` (loopback, SSH-tunnel only) | `qdrant_data` |
 | `app` | local `Dockerfile` | internal only (`rag_internal`) | — |
 | `frontend` | local `Dockerfile`, `streamlit run` | internal only (`rag_internal`) | — |
-| `nginx` | `nginx:alpine` | `80`/`443` (public — sole ingress) | — |
 
 All services run `restart: unless-stopped`. `docker-compose.frontend.yml` is a local-dev override —
 it doesn't add new services, it exposes `app`/`frontend`'s ports directly to the host (`8000`/`8501`)
 for the "infra in Docker, app/frontend running natively" workflow.
-`docker-compose.local-prod.yml` is a separate override for testing the production nginx topology
-locally with mkcert certs.
+`deploy/compose.yml` runs the same services from the released GHCR image, with every port bound to
+`127.0.0.1`. The host gives the HTTPS proxy (see `docs/DEPLOYMENT.md` § "Deploying a release").
 
 ---
 

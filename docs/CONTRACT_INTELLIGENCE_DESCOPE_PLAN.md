@@ -16,7 +16,7 @@ Purchase Invoice, and Supplier Scorecard entirely — keep Contract + Terms and 
 PDF attachments) as the sole ingested doctypes. This sidesteps the aggregation problem by removing
 its only real use case (PO/Invoice totals and counts) rather than fixing it; aggregation is deferred
 to a future enhancement or separate project, not designed here. The goal is a narrower, "foolproof"
-system for a portfolio demo: semantic search over contract/clause language, where RAG has no
+system for a demo: semantic search over contract/clause language, where RAG has no
 structured-query weak spot left to explain around.
 
 **Refactor vs. new project:** refactor the existing repo. It's small (~7,150 lines of Python

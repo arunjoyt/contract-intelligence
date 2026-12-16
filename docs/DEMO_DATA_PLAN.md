@@ -7,7 +7,7 @@ against today's `prag01.test` state.
 ## Context
 
 `prag01.test`'s `Contract`/`Terms and Conditions` data has accumulated stale integration-test junk (18
-placeholder `MA Inc.` contracts) and needs to be rebuilt into a clean, portfolio-ready dataset. The seed
+placeholder `MA Inc.` contracts) and needs to be rebuilt into a clean demo dataset. The seed
 tool must also work unmodified against a completely empty site — no records of any kind — so it's
 portable across site resets and fresh environments, not a one-off cleanup tied to `prag01.test`'s
 current junk. Goals:

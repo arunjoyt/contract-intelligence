@@ -186,6 +186,14 @@ so ingestion embedding cost is tracked (see `docs/ARCHITECTURE.md` § Observabil
 
 ## Deployment
 
+A release is one container image: a `v*` tag on `main` (matching `pyproject.toml`'s version) makes
+CI build it and push `ghcr.io/arunjoyt/contract-intelligence:<version>`. `app` and `frontend` run
+the same image (CPU-only torch, reranker baked in). `deploy/compose.yml` is an example that runs a
+release with every port on `127.0.0.1`; it is not a tested deploy for any one host. The repo names
+no hosting provider, instance type, region, or server address — the host supplies the HTTPS proxy,
+hostnames, secrets and backups (`docs/DEPLOYMENT.md` § "What a host must give";
+`docs/adr/0003-one-image-any-host.md`). `docker-compose.yml` is for local dev and builds from source.
+
 Two access-control options are documented in `docs/DEPLOYMENT.md` — pick based on ERPNext hosting:
 
 - **Option A (Frappe custom app)**: native ERPNext desk integration; a `@frappe.whitelist()` method checks
@@ -202,8 +210,14 @@ Allowed roles in both options: `Purchase Manager`, `Purchase User`, `Accounts Us
 
 ## CI
 
-GitHub Actions (`.github/workflows/ci.yml`): `ruff check .` and `pytest tests/` on every
-push (tests run with no network — OpenAI and Qdrant are mocked). That's the whole CI surface.
+GitHub Actions:
+
+- `.github/workflows/ci.yml`: `ruff check .` and `pytest tests/` on every branch push (tests run
+  with no network — OpenAI and Qdrant are mocked).
+- `.github/workflows/release.yml`: on a `v*` tag — checks the tag is on `main` and matches
+  `pyproject.toml`, calls `ci.yml`, builds the image, smoke-tests `GET /health` (Hugging Face
+  offline), pushes to GHCR, and optionally sends a release event to `vars.DEPLOY_REPOSITORY`
+  (token in `secrets.DEPLOY_TOKEN`).
 
 RAGAS evaluation is **not** in CI — it's a manual local run (`python evaluation/evaluate.py`,
 `--split dev|test|all`) against a populated Qdrant collection. `evaluation/results.baseline.json`

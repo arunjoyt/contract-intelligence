@@ -227,65 +227,24 @@ OAuth Bearer token doesn't have resource-API read access to it.
 ### Infrastructure Topology
 
 ```
-Internet (443/80)
-    └── Nginx
-          ├── contract-intelligence.example.com     → Streamlit  (internal: 8501)
-          └── api.contract-intelligence.example.com → FastAPI    (internal: 8000)
-                  [Docker network: rag_internal — no external routing]
-                  ├── Qdrant    (6333, private)
-                  └── Langfuse  (3000, private)
-                        └── Postgres (5432, private)
+Internet (443)
+    └── HTTPS reverse proxy (given by the host — see "What a host must give")
+          ├── contract-intelligence.example.com     → Streamlit  (127.0.0.1:8501)
+          └── api.contract-intelligence.example.com → FastAPI    (127.0.0.1:8000)
+                  [Docker network — no external routing]
+                  ├── Qdrant    (127.0.0.1:6333, SSH tunnel only)
+                  └── Langfuse  (127.0.0.1:3000, SSH tunnel only)
+                        └── Postgres (no published port)
 
-ERPNext cloud instance
+ERPNext instance
     └── Called by FastAPI during /auth/callback (token exchange + role fetch)
     └── Sends webhooks to https://api.contract-intelligence.example.com/webhook/erpnext
 ```
 
-**`docker-compose.yml` for Option B** (see the actual file at repo root — this is a summary, not a
-verbatim copy):
-```yaml
-networks:
-  rag_internal:
-    driver: bridge
-    # No public ports on the network itself — nginx is the sole ingress for
-    # app traffic. All services get restart: unless-stopped (survives
-    # instance stop/reboot).
-
-services:
-  app:                    # FastAPI — no ports: mapping
-    networks: [rag_internal]
-
-  frontend:               # Streamlit — no ports: mapping
-    networks: [rag_internal]
-
-  qdrant:
-    ports: ["127.0.0.1:6333:6333"]  # loopback-only — SSH tunnel, see §11
-    networks: [rag_internal]
-
-  langfuse:
-    ports: ["127.0.0.1:3000:3000"]  # loopback-only — SSH tunnel, see §12
-    networks: [rag_internal]
-
-  postgres:
-    networks: [rag_internal]
-
-  nginx:
-    ports: ["80:80", "443:443"]
-    networks: [rag_internal]  # sole bridge to public internet traffic
-```
-
-**Nginx configuration notes:**
-- Domains are set once via `FRONTEND_DOMAIN`/`API_DOMAIN` in `.env` — substituted into nginx's
-  config automatically at container start (`nginx/templates/contract-intelligence.conf.template`), no
-  manual editing of `nginx.conf` required
-- The port-80 redirect block is marked `default_server` — without it, the base `nginx:alpine`
-  image's own leftover `/etc/nginx/conf.d/default.conf` (a stock "Welcome to nginx" page,
-  `server_name localhost`) sorts first alphabetically and silently catches any request whose Host
-  header isn't one of ours (e.g. bots hitting the raw IP)
-- `proxy_read_timeout 120s` on the FastAPI location — LLM calls take 20–30s
-- `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for`
-- TLS via certbot / Let's Encrypt
-- Streamlit requires WebSocket: `proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade";`
+`deploy/compose.yml` runs this topology from the released image. Every published port binds to
+`127.0.0.1`, so the host's proxy is the only public entry. The proxy needs WebSocket support for
+Streamlit and a response timeout of 120 s or more on the API hostname. See "Deploying a release"
+below for the full list.
 
 **ERPNext webhook URL:**
 ```
@@ -294,7 +253,7 @@ https://api.contract-intelligence.example.com/webhook/erpnext
 
 ### Verification
 
-1. `docker compose up -d` — all services start; nginx on 443
+1. `docker compose up -d` — all services start; the host's proxy serves HTTPS
 2. `https://contract-intelligence.example.com` — "Login with ERPNext" button visible
 3. Click → redirected to ERPNext login → log in as `Purchase Manager` → redirected back to chat UI
 4. Repeat with a user outside allowed roles → `403 Access Denied`
@@ -420,7 +379,7 @@ bench --site <site-name> restore \
   --with-public-files sites/<site-name>/private/backups/<timestamp>-<site-name>-files.tar
 ```
 
-**Copying to a different machine** (e.g. local backup → VPS) — `scp` the four backup files to the
+**Copying to a different machine** (e.g. local backup → server) — `scp` the four backup files to the
 target bench's `sites/<site-name>/private/backups/` directory first, then run the restore command
 there:
 
@@ -441,7 +400,7 @@ Then, on the remote host, run the restore command above with `<remote-site-name>
 The `contract` collection is Qdrant's own copy of every chunk + embedding. It's regenerable via
 `POST /ingest/full` against ERPNext, but that re-embeds everything through OpenAI again (time + cost),
 so snapshotting it is worthwhile the same way ERPNext's bench backup is. Qdrant's snapshot API does
-this — run against the container's exposed port (`localhost:6333` for local dev; loopback-only on a VPS,
+this — run against the container's exposed port (`localhost:6333` for local dev; loopback-only on a server,
 so run these from the host or over an SSH tunnel).
 
 > **Note:** snapshots are written to `/qdrant/snapshots` inside the container, which is **not** one of
@@ -470,7 +429,7 @@ curl -X POST http://localhost:6333/collections/contract/snapshots/upload \
   -F "snapshot=@<snapshot-file>.snapshot"
 ```
 
-**Copying to a different machine** (e.g. local backup → VPS): `scp` the `.snapshot` (and `.checksum`)
+**Copying to a different machine** (e.g. local backup → server): `scp` the `.snapshot` (and `.checksum`)
 file to the target host, then run the restore `curl` above against that host's Qdrant port. The API
 side's `hybrid_search`'s in-memory BM25 index is rebuilt automatically from Qdrant at API startup
 (see `api/main.py`'s lifespan hook), so no separate BM25 backup is needed.
@@ -573,7 +532,7 @@ from a checkout that has `.env`; step `[3/3]`'s header prints the role it resolv
    `pg_restore --list` before reporting success. Lands in `$BACKUP_ROOT/postgres/`.
 
 Each step is timestamped independently and **skips with a warning rather than failing the whole run**
-if its prerequisites aren't met — e.g. no local bench on a VPS, or a container that isn't up. The
+if its prerequisites aren't met — e.g. no local bench on the server, or a container that isn't up. The
 script's own exit code is non-zero if any attempted step failed (as opposed to being skipped), so it's
 safe to wire into cron/CI for a non-zero-on-failure check. `.env` is deliberately left out — see below.
 
@@ -649,7 +608,7 @@ box — nothing in the stack can start.
   OpenAI/ERPNext OAuth app dashboards) rather than copying the file around.
 - If you do keep an encrypted copy, treat rotating any one of these secrets as invalidating that copy —
   update the vault entry at rotation time (see `docs/DEPLOYMENT.md`'s "`.env` changes vs. code changes"
-  note under "Ongoing ops" for how a rotated value gets picked up by the running containers).
+  note under "9. Ongoing ops" for how a rotated value gets picked up by the running containers).
 
 ---
 
@@ -661,153 +620,142 @@ Option B was chosen and merged. The table below maps the delivered modules to `I
 |---|---|---|
 | **Step 12** (FastAPI) | `api/auth/` + `api/routers/auth.py` | OAuth2 authorize URL, PKCE, token exchange, role fetch, JWT mint/decode, `require_allowed_role` dependency wired onto `POST /query` |
 | **Step 13** (Streamlit) | `frontend/auth_ui.py` | Login page, OAuth2 redirect, JWT storage in `st.session_state`; main chat UI gated behind session JWT |
-| **Step 15** (Docker Compose) | `docker-compose.yml` | Services on `rag_internal` network; nginx as sole public gateway |
+| **Step 15** (Docker Compose) | `docker-compose.yml`, `deploy/compose.yml` | Services on one internal network; the host's HTTPS proxy is the only public entry (see "Deploying a release") |
 
 Option A (Frappe custom app) was not implemented — use the Option A section above if you later need native ERPNext desk integration.
 
 ---
 
-## AWS Deployment (Option B, single EC2 instance)
+## Deploying a release (Option B)
 
-This section covers running the existing `docker-compose.yml` topology (nginx as sole public ingress,
-everything else on the internal `rag_internal` network) on a single AWS EC2 instance. It assumes ERPNext
-runs on a separate/existing server (self-hosted bench or Frappe Cloud) reachable over the internet — not
-on the same instance or VPC.
+A release is one container image that CI publishes to GHCR on a `v*` tag
+(`.github/workflows/release.yml`). The `app` and `frontend` services both run it. Only the start
+command differs. `deploy/compose.yml` is an example that runs the image with Qdrant, Postgres, and
+Langfuse on one machine. It is not a tested deploy for any one host. This section assumes that
+ERPNext runs on a different server that the host can reach.
 
-For a more "cloud-native" setup (ECS/Fargate, RDS, ALB), the services would need to be split apart
-individually; that is a larger lift than a single `docker compose up -d` and is not covered here.
+### What a host must give
 
-### 1. Provision the instance
+The image does not include a reverse proxy, TLS, DNS, or backups. The host gives them:
 
-- **AMI**: Ubuntu 22.04 LTS or Amazon Linux 2023.
-- **Size**: `t3.large` (2 vCPU / 8GB) minimum — Qdrant, Langfuse+Postgres, FastAPI, Streamlit, nginx, and
-  the reranker's cross-encoder model all run on one box.
-- **Storage**: 30GB gp3 (Qdrant vectors + Postgres + Docker images).
-- **Security group**:
-  - Inbound: 22 (SSH, restrict to your IP), 80, 443 (0.0.0.0/0)
-  - Outbound: all (needed to reach ERPNext, OpenAI, and for OAuth/webhook round-trips)
-  - Do **not** expose 6333 (Qdrant), 3000 (Langfuse), or 5432 (Postgres) — they must stay on the internal
-    `rag_internal` Docker network, same as the existing compose file enforces.
-- Allocate an **Elastic IP** and associate it with the instance so DNS survives reboots/replacements.
+- An HTTPS reverse proxy with WebSocket support. Streamlit needs WebSocket.
+- A response timeout of 120 s or more on the API hostname. LLM calls take 20–30 s.
+- A proxy that keeps the `Host` header.
+- Two hostnames: one for the frontend and one for the API.
+- A public URL for the ERPNext webhook (`https://<api-hostname>/webhook/erpnext`).
+- A safe place for the secrets in `.env`.
+- Backups of Qdrant and Postgres, kept outside the server.
+- About 3 GB of RAM for the stack. The idle stack with an empty collection uses about 0.9 GB.
+  Measure with your data. The numbers in `docs/BENCHMARKS.md` come from a host with 2 vCPU and 8 GB RAM.
 
-### 2. DNS (Route53)
+Do not expose 6333 (Qdrant), 3000 (Langfuse), or 5432 (Postgres) to the internet.
+`deploy/compose.yml` binds every port to `127.0.0.1`.
 
-Create two `A` records pointing at the Elastic IP:
-```
-contract-intelligence.<yourdomain>      → Elastic IP
-api.contract-intelligence.<yourdomain>  → Elastic IP
-```
-Wait for propagation before running certbot — it validates ownership via HTTP-01 on port 80.
+### 1. Choose a release
 
-### 3. Bootstrap the box
+Releases are tagged `v<version>` in this repository. The image is
+`ghcr.io/arunjoyt/contract-intelligence:<version>`. Set `VERSION` to the release that you deploy.
+Set `IMAGE` only to use an image from a different registry.
 
-```bash
-ssh ubuntu@<elastic-ip>
-curl -fsSL https://get.docker.com | sudo sh
-sudo usermod -aG docker $USER   # log out/in after this
-sudo apt install -y docker-compose-plugin certbot
-```
+### 2. DNS and the HTTPS proxy
 
-### 4. Get the code + secrets onto the box
+1. Point the two hostnames at the host.
+2. Send the frontend hostname to `127.0.0.1:8501`.
+3. Send the API hostname to `127.0.0.1:8000`.
+4. Turn on WebSocket support for the frontend hostname.
+5. Set a response timeout of 120 s or more for the API hostname.
 
-```bash
-git clone <your-repo-url> contract-intelligence && cd contract-intelligence
-cp .env.example .env
-```
+### 3. Secrets (`.env`)
 
-Fill in `.env` per the production checklist in the README — generate secrets with `openssl rand -hex 32`:
-`WEBHOOK_SECRET`, `ADMIN_SECRET`, `JWT_SECRET`, `LANGFUSE_NEXTAUTH_SECRET`, `LANGFUSE_SALT`,
-`LANGFUSE_ADMIN_PASSWORD`, and `LANGFUSE_PUBLIC_KEY`/`LANGFUSE_SECRET_KEY` (any string — they self-seed on
-first Langfuse boot). Also generate `POSTGRES_USER`/`POSTGRES_PASSWORD` (`openssl rand -hex 16`) for a
-**fresh** deploy — but if you're redeploying onto a box with an existing `pg_data` volume, these two
-must instead match whatever the volume was originally initialized with; Postgres only applies
-`POSTGRES_USER`/`POSTGRES_PASSWORD` on first init of an empty data directory, so changing the value
-without recreating the volume breaks the `langfuse` service's DB connection rather than rotating the
-credential. Plus:
+Put `deploy/compose.yml` and a `.env` file in one folder on the host. Start `.env` from
+`.env.example`. The host does not need the rest of the repository.
+
+Generate these secrets with `openssl rand -hex 32`: `WEBHOOK_SECRET`, `ADMIN_SECRET`, `JWT_SECRET`,
+`LANGFUSE_NEXTAUTH_SECRET`, `LANGFUSE_SALT`, and `LANGFUSE_ADMIN_PASSWORD`.
+`LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` can be any strings. Langfuse seeds them on first start.
+
+For a **fresh** deploy, generate `POSTGRES_USER` and `POSTGRES_PASSWORD` with `openssl rand -hex 16`.
+For a host with an existing `pg_data` volume, use the values that first set up the volume. Postgres
+reads these two values only when the data directory is empty. A new value without a new volume
+breaks the Langfuse database connection. It does not rotate the credential.
+
+Also set:
 
 ```bash
-ERPNEXT_URL=https://<your-existing-erpnext-host>
+ERPNEXT_URL=https://<your-erpnext-host>
 ERPNEXT_API_KEY=...
 ERPNEXT_API_SECRET=...
 OPENAI_API_KEY=...
-OAUTH_REDIRECT_URI=https://api.contract-intelligence.<yourdomain>/auth/callback
-FRONTEND_URL=https://contract-intelligence.<yourdomain>
-PUBLIC_API_URL=https://api.contract-intelligence.<yourdomain>
-FRONTEND_DOMAIN=contract-intelligence.<yourdomain>
-API_DOMAIN=api.contract-intelligence.<yourdomain>
+QDRANT_COLLECTION=contract
+OAUTH_REDIRECT_URI=https://<api-hostname>/auth/callback
+FRONTEND_URL=https://<frontend-hostname>
+PUBLIC_API_URL=https://<api-hostname>
 ```
 
-`FRONTEND_DOMAIN`/`API_DOMAIN` (bare hostnames, no scheme) drive nginx's config — they're
-substituted into `nginx/templates/contract-intelligence.conf.template` automatically on every container
-start, so `nginx/nginx.conf` never needs manual editing and survives `git pull` cleanly.
+Make sure that the host can reach ERPNext (`curl -I $ERPNEXT_URL`) before you continue.
 
-Since ERPNext is a separate/existing server, confirm it's reachable from the EC2 box
-(`curl -I $ERPNEXT_URL` from the instance) before proceeding — if it's currently only on a private
-network or localhost, that's the one networking gap to close first.
+### 4. ERPNext-side config
 
-### 5. TLS certs
+- **Integrations → OAuth Client**: set the Redirect URI to `https://<api-hostname>/auth/callback`.
+- **Webhook records**: set each `request_url` to `https://<api-hostname>/webhook/erpnext`. See
+  "ERPNext Webhook Setup" earlier in this document.
+
+### 5. Launch
 
 ```bash
-sudo certbot certonly --standalone \
-  -d contract-intelligence.<yourdomain> \
-  -d api.contract-intelligence.<yourdomain>
+VERSION=<version> docker compose up -d
+docker compose ps   # all 5 services are up
 ```
 
-### 6. ERPNext-side config (on the existing ERPNext server)
+### 6. Trigger the initial full ingest
 
-- **Integrations → OAuth Client**: update Redirect URI to
-  `https://api.contract-intelligence.<yourdomain>/auth/callback`.
-- **Webhook records**: update each `request_url` to
-  `https://api.contract-intelligence.<yourdomain>/webhook/erpnext` (see the webhook table earlier in this
-  document).
-
-### 7. Launch
+Webhooks cover only documents that change after you set them up. Existing ERPNext data needs one
+full re-index:
 
 ```bash
-docker compose up -d
-docker compose ps   # confirm all 6 services healthy
-```
-
-### 8. Trigger the initial full ingest
-
-Webhooks only cover documents created/changed *after* they're wired up — existing ERPNext data
-needs one manual full re-index:
-
-```bash
-curl -X POST https://api.contract-intelligence.<yourdomain>/ingest/full \
+curl -X POST https://<api-hostname>/ingest/full \
   -H "X-Admin-Secret: <your ADMIN_SECRET from .env>"
 ```
-Runs as a background task; watch progress with `docker compose logs app -f` on the instance.
 
-### 9. Verify
+The ingest runs as a background task. Watch it with `docker compose logs app -f`.
+
+### 7. Verify
 
 ```bash
-curl https://api.contract-intelligence.<yourdomain>/health
-curl -I https://<elastic-ip>:6333   # should fail/timeout — not publicly reachable
+curl https://<api-hostname>/health
+curl -I http://<host-public-address>:6333   # must fail: Qdrant has no public port
 ```
-Then in a browser: `https://contract-intelligence.<yourdomain>` → **Login with ERPNext** → sign in as
-`Purchase Manager` → run a query and confirm citations come back. Trigger a real ERPNext webhook (e.g.
-submit a PO) and confirm it re-indexes.
 
-### 10. Ongoing ops
+Then open `https://<frontend-hostname>` in a browser. Click **Login with ERPNext**, sign in as
+`Purchase Manager`, and run a query. Make sure that the answer has citations. Change a Contract in
+ERPNext and make sure that the webhook re-indexes it.
 
-- Cert renewal cron (see header comment in `nginx/nginx.conf`):
-  `0 3 * * * certbot renew --quiet && docker compose exec nginx nginx -s reload`
-- Back up the `pg_data` and `qdrant_data` named volumes periodically — an EBS snapshot of the instance is
-  the simplest option for a single-box deployment.
-- Deploys: `git pull && docker compose up -d --build`.
-- **`.env` changes vs. code changes** — `env_file: .env` only loads at container start, so a value
-  change (e.g. rotating `OPENAI_API_KEY` or `WEBHOOK_SECRET`) needs
-  `docker compose up -d --force-recreate <service>`. A **code** change needs a rebuild
-  (`docker compose up -d --build <service>`) since `app`/`frontend` bake the source into the image
-  via `COPY . .` in the Dockerfile — `--force-recreate` alone reuses the old image and silently keeps
-  running stale code.
-- Every service in `docker-compose.yml` has `restart: unless-stopped`, so the whole stack comes back
-  up automatically after a host reboot or Docker daemon restart without manual intervention.
+### 8. Upgrade to a new release
+
+```bash
+VERSION=<new-version> docker compose up -d
+```
+
+Compose pulls the new image and recreates `app` and `frontend`. The data volumes stay.
+
+### 9. Ongoing ops
+
+- `env_file: .env` loads only when a container starts. After you change a value in `.env`, run
+  `docker compose up -d --force-recreate <service>`.
+- Every service has `restart: unless-stopped`. The stack starts again after a host reboot or a
+  Docker restart.
+
+### 10. Backups
+
+Back up the `qdrant_data` and `pg_data` volumes, and keep the copies outside the server. The
+sections "Qdrant Backup & Restore" and "Langfuse Postgres Backup & Restore" give the commands.
+`scripts/backup_all.sh` runs them together. It expects the container names that
+`deploy/compose.yml` gives (`contract-intelligence-qdrant-1`, `contract-intelligence-postgres-1`).
+Point `ENV_FILE` at the host's `.env`.
 
 ### 11. Inspecting Qdrant
 
-Qdrant ships a built-in web dashboard (`/dashboard`) on its API port, and `docker-compose.yml` binds that
+Qdrant ships a built-in web dashboard (`/dashboard`) on its API port, and the compose files bind that
 port to `127.0.0.1` on the host — reachable via SSH tunnel, same as Langfuse (§12), never from the public
 internet. `curl` also isn't installed in the `app` image (`python:3.11-slim`), so the API examples below
 use Python's own `urllib` from inside the container instead. Replace `contract` with your
@@ -815,12 +763,11 @@ use Python's own `urllib` from inside the container instead. Replace `contract` 
 
 #### Browsing the Qdrant dashboard (SSH tunnel)
 
-`docker-compose.yml` binds Qdrant's port 6333 to `127.0.0.1` on the host (not `0.0.0.0`) — it's still not
-publicly reachable (no security group change needed, same as the "don't expose 3000/6333/5432" rule
-above), but a tunnel from your laptop can reach it:
+The compose files bind Qdrant's port 6333 to `127.0.0.1` on the host (not `0.0.0.0`). It is not
+publicly reachable (see "What a host must give" above), but a tunnel from your laptop can reach it:
 
 ```bash
-ssh -L 6333:localhost:6333 ubuntu@<elastic-ip>
+ssh -L 6333:localhost:6333 <user>@<host>
 ```
 
 Then browse `http://localhost:6333/dashboard` on your laptop — collections, point counts, and payload
@@ -878,12 +825,11 @@ search, `rerank`, `generate`) is a child row in `observations` linked by `trace_
 
 #### Browsing the Langfuse UI (SSH tunnel)
 
-`docker-compose.yml` binds Langfuse's port 3000 to `127.0.0.1` on the host (not `0.0.0.0`) — it's still
-not publicly reachable (no security group change needed, same as the "don't expose 3000/6333/5432"
-rule above), but a tunnel from your laptop can reach it:
+The compose files bind Langfuse's port 3000 to `127.0.0.1` on the host (not `0.0.0.0`). It is not
+publicly reachable (see "What a host must give" above), but a tunnel from your laptop can reach it:
 
 ```bash
-ssh -L 3000:localhost:3000 ubuntu@<elastic-ip>
+ssh -L 3000:localhost:3000 <user>@<host>
 ```
 
 Then browse `http://localhost:3000` on your laptop. Login: `admin@localhost.local` /
@@ -978,7 +924,7 @@ re-index failure is one trace to open. See `docs/ARCHITECTURE.md` § Observabili
 **Problem:** SSH tunneling works for a single operator but doesn't scale to a team — everyone needs SSH
 key access to the box and has to re-run `ssh -L` every session.
 
-**Approach (future):** Install Tailscale on the EC2 host and join it to a tailnet; each teammate installs
+**Approach (future):** Install Tailscale on the host and join it to a tailnet; each teammate installs
 Tailscale on their own device and joins the same tailnet. Once joined, Langfuse (and Qdrant, if useful) can
 be reached directly at the host's Tailscale IP without any port-forwarding step, while port 3000/6333
 remain closed to the public internet — only devices authenticated to the tailnet can reach them.
