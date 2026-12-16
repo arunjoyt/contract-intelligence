@@ -1,0 +1,105 @@
+name: Release
+
+# A v* tag on main publishes one image to GHCR. The app and frontend services both run it.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/contract-intelligence
+
+jobs:
+  check-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Tag is on main
+        run: |
+          git fetch origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "::error::$GITHUB_REF_NAME is not on main"; exit 1; }
+
+      - name: Tag agrees with pyproject.toml
+        id: version
+        run: |
+          version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match pyproject.toml version $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: check-tag
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    needs: [check-tag, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ needs.check-tag.outputs.version }}
+    services:
+      qdrant:
+        image: qdrant/qdrant:latest
+        ports: ["6333:6333"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: docker build -t "$IMAGE:$TAG" .
+
+      # Start the API with no network access to Hugging Face, to prove the reranker is baked in.
+      # OpenAI and ERPNext are not called at startup, so placeholder values are enough.
+      - name: Smoke test GET /health
+        run: |
+          docker run -d --name smoke --network host \
+            -e HF_HUB_OFFLINE=1 \
+            -e QDRANT_URL=http://localhost:6333 -e QDRANT_COLLECTION=smoke \
+            -e OPENAI_API_KEY=placeholder \
+            -e ERPNEXT_URL=http://erpnext.invalid \
+            -e ERPNEXT_API_KEY=placeholder -e ERPNEXT_API_SECRET=placeholder \
+            "$IMAGE:$TAG"
+          for _ in $(seq 60); do
+            curl -fsS http://localhost:8000/health && exit 0
+            sleep 2
+          done
+          docker logs smoke
+          exit 1
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push
+        run: docker push "$IMAGE:$TAG"
+
+  # Optional: tell a deployment repository that a new image exists.
+  # Runs only when the DEPLOY_REPOSITORY variable is set (owner/name);
+  # DEPLOY_TOKEN must be allowed to dispatch events on it.
+  notify-deploy:
+    needs: [check-tag, image]
+    if: vars.DEPLOY_REPOSITORY != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send release event
+        env:
+          GH_TOKEN: ${{ secrets.DEPLOY_TOKEN }}
+          VERSION: ${{ needs.check-tag.outputs.version }}
+        run: |
+          gh api "repos/${{ vars.DEPLOY_REPOSITORY }}/dispatches" \
+            -f event_type=contract-intelligence-release \
+            -f "client_payload[version]=$VERSION" \
+            -f "client_payload[image]=$IMAGE:$VERSION"
